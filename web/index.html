@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Evidence Recorder</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  body{font-family:Segoe UI,Arial,sans-serif;background:#111827;color:#e5e7eb;margin:0;padding:24px}
+  .card{max-width:760px;margin:auto;background:#1f2937;border-radius:12px;padding:24px}
+  h1{margin-top:0;font-size:22px}
+  fieldset{border:1px solid #374151;border-radius:8px;margin:14px 0}
+  label{display:block;margin:6px 0}
+  input[type=number]{width:60px}
+  button{padding:10px 20px;border:0;border-radius:8px;font-size:15px;cursor:pointer;margin-right:8px}
+  #start{background:#16a34a;color:#fff}#pause{background:#d97706;color:#fff}#stop{background:#dc2626;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  #status{margin:14px 0;font-size:18px;font-variant-numeric:tabular-nums}
+  video{width:100%;background:#000;border-radius:8px;margin-top:10px}
+  meter{width:100%}
+  a.dl{display:inline-block;margin-top:10px;background:#2563eb;color:#fff;padding:10px 20px;border-radius:8px;text-decoration:none}
+  small{color:#9ca3af}
+  #shots{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
+  #shots figure{margin:0;width:170px;font-size:11px}#shots img{width:100%;border-radius:6px}
+  #shots a{color:#93c5fd}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Evidence Recorder</h1>
+  <fieldset><legend>Audio</legend>
+    <label><input type="checkbox" id="sysAudio" checked> System / tab audio (tick "Share audio" in the browser picker)</label>
+    <label><input type="checkbox" id="mic"> Microphone
+      <select id="micSel"></select></label>
+    <label><input type="checkbox" id="clean" checked> Clear voice: echo cancellation, noise suppression, auto gain (mic)</label>
+    <label>Mic gain <input type="range" id="micGain" min="0" max="3" step="0.1" value="1">
+      System gain <input type="range" id="sysGain" min="0" max="2" step="0.1" value="1"></label>
+    <label>Audio quality
+      <select id="abr"><option value="128000">128 kbps</option><option value="192000" selected>192 kbps</option><option value="256000">256 kbps</option></select></label>
+    <meter id="level" min="0" max="1" value="0"></meter>
+  </fieldset>
+  <fieldset><legend>Video</legend>
+    <label>Frame rate <select id="fps"><option>5</option><option>15</option><option selected>30</option><option>60</option></select>
+      &nbsp; Quality <select id="vbr"><option value="2500000">Standard</option><option value="5000000" selected>High</option><option value="10000000">Very high</option></select></label>
+    <label><input type="checkbox" id="stamp" checked> Burn in timestamp</label>
+  </fieldset>
+  <fieldset><legend>Snapshots</legend>
+    <label><input type="checkbox" id="recVideo" checked> Record video (untick for snapshots only)</label>
+    <label><input type="checkbox" id="auto"> Auto snapshot every <input type="number" id="every" min="1" value="30"> seconds</label>
+    <label>Format <select id="sfmt"><option value="image/png">PNG</option><option value="image/jpeg">JPEG</option></select></label>
+  </fieldset>
+  <fieldset><legend>Stop automatically after (0 = manual)</legend>
+    <input type="number" id="hh" min="0" value="0"> h
+    <input type="number" id="mm" min="0" max="59" value="0"> m
+    <input type="number" id="ss" min="0" max="59" value="0"> s
+  </fieldset>
+  <button id="start">● Start (choose window/screen)</button>
+  <button id="pause" disabled>Pause</button>
+  <button id="stop" disabled>Stop</button>
+  <button id="snap" disabled style="background:#7c3aed;color:#fff">📷 Snapshot</button>
+  <div id="status">Ready.</div>
+  <div id="out"></div>
+  <div id="shots"></div>
+  <small>Everything runs locally in your browser; nothing is uploaded. Use Chrome/Edge 126+ for direct MP4 output.
+  Browsers cannot capture a minimized window (the picture freezes) &mdash; keep the shared window open on screen or on another monitor.</small>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+let srcVid, autoId, shotCount = 0, shotList = [], rec, chunks = [], streams = [], actx, raf, timerId, started, pausedAt, pausedTotal, limitMs, mime, ext;
+
+async function listMics() {
+  try {
+    const t = await navigator.mediaDevices.getUserMedia({audio:true}); t.getTracks().forEach(x=>x.stop());
+    const d = (await navigator.mediaDevices.enumerateDevices()).filter(x=>x.kind==='audioinput');
+    $('micSel').innerHTML = d.map(x=>`<option value="${x.deviceId}">${x.label||'Microphone'}</option>`).join('');
+  } catch(e) {}
+}
+$('mic').addEventListener('change', e => { if (e.target.checked) listMics(); });
+
+function pickMime() {
+  const c = ['video/mp4;codecs=avc1.640028,mp4a.40.2','video/mp4;codecs=avc1,mp4a.40.2','video/mp4',
+             'video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'];
+  return c.find(t => MediaRecorder.isTypeSupported(t));
+}
+const fmt = ms => { const s=Math.floor(ms/1000); return [s/3600|0,(s/60|0)%60,s%60].map(n=>String(n).padStart(2,'0')).join(':'); };
+const stampName = () => new Date().toISOString().slice(0,19).replace(/[:T]/g,'-');
+
+async function start() {
+  $('out').innerHTML = '';
+  mime = pickMime();
+  if (!mime) { alert('MediaRecorder not supported in this browser.'); return; }
+  ext = mime.startsWith('video/mp4') ? 'mp4' : 'webm';
+  let disp;
+  try {
+    disp = await navigator.mediaDevices.getDisplayMedia({
+      video:{frameRate:+$('fps').value},
+      audio: $('sysAudio').checked ? {echoCancellation:false,noiseSuppression:false,autoGainControl:false} : false });
+  } catch(e) { $('status').textContent = 'Capture cancelled.'; return; }
+  streams = [disp];
+  let videoTrack = disp.getVideoTracks()[0];
+  srcVid = document.createElement('video'); srcVid.srcObject = new MediaStream([videoTrack]); srcVid.muted = true; srcVid.playsInline = true;
+  srcVid.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none';
+  document.body.appendChild(srcVid);
+  srcVid.play().catch(()=>{});
+  await new Promise(r => { if (srcVid.videoWidth) return r(); srcVid.onloadedmetadata = r; setTimeout(r, 3000); });
+  shotCount = 0; shotList = []; $('shots').innerHTML = '';
+  rec = null;
+  if (!$('recVideo').checked) { disp.getAudioTracks().forEach(t => t.stop()); beginSession(); return; }
+
+  if ($('stamp').checked) {
+    const v = document.createElement('video'); v.srcObject = new MediaStream([videoTrack]); v.muted = true; await v.play();
+    const cv = document.createElement('canvas'), g = cv.getContext('2d');
+    const draw = () => {
+      cv.width = v.videoWidth||1280; cv.height = v.videoHeight||720;
+      g.drawImage(v,0,0);
+      const t = new Date().toLocaleString('sv-SE'), fs = Math.max(14, cv.height/40);
+      g.font = `bold ${fs}px Consolas,monospace`;
+      g.fillStyle='rgba(0,0,0,.7)'; g.fillRect(6,6,g.measureText(t).width+12,fs+10);
+      g.fillStyle='#fde047'; g.fillText(t,12,6+fs);
+      raf = requestAnimationFrame(draw);
+    };
+    draw();
+    videoTrack = cv.captureStream(+$('fps').value).getVideoTracks()[0];
+    // rAF stops in background tabs; keep drawing via timer fallback
+    window._bg = setInterval(()=>{ if (document.hidden) { cancelAnimationFrame(raf); draw(); } }, 1000/ +$('fps').value);
+  }
+
+  // Audio mix
+  actx = new AudioContext({sampleRate:48000});
+  const dest = actx.createMediaStreamDestination();
+  const analyser = actx.createAnalyser(); analyser.fftSize = 512;
+  const comp = actx.createDynamicsCompressor(); // gentle limiter to avoid clipping
+  comp.threshold.value=-6; comp.ratio.value=4;
+  comp.connect(analyser); comp.connect(dest);
+  if (disp.getAudioTracks().length) {
+    const s = actx.createMediaStreamSource(new MediaStream(disp.getAudioTracks()));
+    const gn = actx.createGain(); gn.gain.value = +$('sysGain').value; s.connect(gn); gn.connect(comp);
+  } else if ($('sysAudio').checked) $('status').textContent = 'No system audio shared (tick "Share audio" in the picker).';
+  if ($('mic').checked) {
+    try {
+      const c = $('clean').checked;
+      const ms = await navigator.mediaDevices.getUserMedia({audio:{
+        deviceId: $('micSel').value ? {exact:$('micSel').value} : undefined,
+        echoCancellation:c, noiseSuppression:c, autoGainControl:c, channelCount:1, sampleRate:48000}});
+      streams.push(ms);
+      const s = actx.createMediaStreamSource(ms);
+      const gn = actx.createGain(); gn.gain.value = +$('micGain').value; s.connect(gn); gn.connect(comp);
+    } catch(e) { alert('Microphone unavailable: '+e.message); }
+  }
+  const buf = new Uint8Array(analyser.fftSize);
+  (function meter(){ if(!actx||actx.state==='closed')return; analyser.getByteTimeDomainData(buf);
+    let m=0; for(const b of buf) m=Math.max(m,Math.abs(b-128)/128); $('level').value=m; setTimeout(meter,60); })();
+
+  const out = new MediaStream([videoTrack, ...dest.stream.getAudioTracks()]);
+  chunks = [];
+  rec = new MediaRecorder(out, {mimeType:mime, videoBitsPerSecond:+$('vbr').value, audioBitsPerSecond:+$('abr').value});
+  rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+  rec.onstop = finish;
+  rec.start(1000);
+  beginSession();
+}
+function beginSession() {
+  streams[0].getVideoTracks()[0].addEventListener('ended', stop);
+  limitMs = (+$('hh').value*3600 + +$('mm').value*60 + +$('ss').value)*1000;
+  started = performance.now(); pausedTotal = 0; pausedAt = 0;
+  timerId = setInterval(tick, 250);
+  if ($('auto').checked) autoId = setInterval(snapshot, Math.max(1, +$('every').value) * 1000);
+  $('snap').disabled = false;
+  $('start').disabled = true; $('pause').disabled = false; $('stop').disabled = false;
+}
+function tick() {
+  if (paused) return;
+  const el = performance.now() - started - pausedTotal;
+  $('status').textContent = (rec ? '● Recording ' : '● Capturing ') + fmt(el) + (limitMs ? '   Remaining ' + fmt(limitMs-el) : '') + '   📷 ' + shotList.length;
+  if (limitMs && el >= limitMs) stop();
+}
+let paused = false;
+function pause() {
+  if (!paused) { if (rec) rec.pause(); paused = true; pausedAt = performance.now(); $('pause').textContent='Resume'; $('status').textContent='Paused'; }
+  else { if (rec) rec.resume(); paused = false; pausedTotal += performance.now()-pausedAt; $('pause').textContent='Pause'; }
+}
+function stop() {
+  if (rec) { if (rec.state !== 'inactive') rec.stop(); }
+  else if (srcVid) finish();
+}
+async function snapshot() {
+  if (paused || !srcVid) return;
+  if (srcVid.paused) srcVid.play().catch(()=>{});
+  let src = srcVid, w = srcVid.videoWidth, h = srcVid.videoHeight, bmp = null;
+  if (!w || !h) {
+    try { bmp = await new ImageCapture(streams[0].getVideoTracks()[0]).grabFrame(); src = bmp; w = bmp.width; h = bmp.height; } catch(e) {}
+  }
+  if (!w || !h) { $('status').textContent = 'No video frame available yet — try again in a moment.'; return; }
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  const g = cv.getContext('2d'); g.drawImage(src, 0, 0);
+  if ($('stamp').checked) {
+    const t = new Date().toLocaleString('sv-SE'), fs = Math.max(14, cv.height/40);
+    g.font = `bold ${fs}px Consolas,monospace`;
+    g.fillStyle = 'rgba(0,0,0,.7)'; g.fillRect(6,6,g.measureText(t).width+12,fs+10);
+    g.fillStyle = '#fde047'; g.fillText(t,12,6+fs);
+  }
+  const type = $('sfmt').value, e = type === 'image/png' ? 'png' : 'jpg';
+  const name = `Evidence_${stampName()}_${String(++shotCount).padStart(3,'0')}.${e}`;
+  cv.toBlob(b => {
+    if (!b) { $('status').textContent = 'Snapshot failed to encode.'; return; }
+    const url = URL.createObjectURL(b);
+    shotList.push({url, name, blob: b});
+    const f = document.createElement('figure');
+    f.innerHTML = `<img src="${url}"><a href="${url}" download="${name}">⬇ ${name}</a>`;
+    $('shots').prepend(f);
+    $('status').textContent = 'Snapshot saved: ' + name + ' (' + shotList.length + ' total)';
+  }, type, 0.92);
+}
+async function saveAllShots() {
+  if (window.showDirectoryPicker) {
+    try {
+      const d = await showDirectoryPicker({mode:'readwrite'});
+      for (const s of shotList) { const fh = await d.getFileHandle(s.name,{create:true}); const w = await fh.createWritable(); await w.write(s.blob); await w.close(); }
+    } catch(e) {}
+    return;
+  }
+  for (const s of shotList) { const a = document.createElement('a'); a.href = s.url; a.download = s.name; a.click(); await new Promise(r=>setTimeout(r,250)); }
+}
+function saveAllButton(extra) {
+  if (!shotList.length) return;
+  $('out').insertAdjacentHTML('beforeend', `<br><button id="saveAll" style="background:#2563eb;color:#fff;margin-top:10px">Save all ${shotList.length} snapshots</button>`);
+  $('saveAll').onclick = saveAllShots;
+}
+function finish() {
+  if (srcVid && srcVid.parentNode) srcVid.remove();
+  clearInterval(autoId); clearInterval(timerId); paused = false; $('snap').disabled = true;
+  if (!rec) {
+    streams.forEach(s => s.getTracks().forEach(t => t.stop())); streams = [];
+    $('status').textContent = 'Finished. ' + shotList.length + ' snapshot(s).';
+    $('start').disabled = false; $('pause').disabled = true; $('stop').disabled = true; $('pause').textContent = 'Pause';
+    srcVid = null; $('out').innerHTML = ''; saveAllButton();
+    return;
+  } clearInterval(window._bg); cancelAnimationFrame(raf);
+  streams.forEach(s => s.getTracks().forEach(t => t.stop())); streams = [];
+  if (actx) { actx.close(); actx = null; }
+  const blob = new Blob(chunks, {type: mime.split(';')[0]});
+  const url = URL.createObjectURL(blob);
+  const name = `Recording_${stampName()}.${ext}`;
+  $('out').innerHTML = `<video controls src="${url}"></video><br>
+    <a class="dl" href="${url}" download="${name}">⬇ Download ${ext.toUpperCase()} (${(blob.size/1048576).toFixed(1)} MB)</a>` +
+    (ext==='webm' ? '<p><small>This browser cannot write MP4 directly. Use Chrome/Edge 126+ for MP4.</small></p>' : '');
+  $('status').textContent = 'Finished. Duration ' + fmt(performance.now()-started-pausedTotal);
+  $('start').disabled = false; $('pause').disabled = true; $('stop').disabled = true; $('pause').textContent='Pause'; $('level').value=0;
+    saveAllButton(); rec = null; srcVid = null;
+}
+  $('snap').onclick = snapshot; $('start').onclick = start; $('pause').onclick = pause; $('stop').onclick = stop;
+</script>
+</body>
+</html>
